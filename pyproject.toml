@@ -1,0 +1,87 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "easy-etl-pg"
+dynamic = ["version"]
+description = "YAML-configured ETL and data-migration tool for PostgreSQL to PostgreSQL."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "ItsM0rty" }, { name = "Ojash Adhikari" }]
+keywords = ["etl", "postgresql", "data-migration", "yaml", "sqlalchemy", "psycopg"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Database",
+    "Typing :: Typed",
+]
+dependencies = [
+    "sqlalchemy>=2.0,<3",
+    "psycopg[binary]>=3.1,<4",
+    "PyYAML>=6.0",
+    "python-dateutil>=2.8",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+    "pytest-cov",
+    "ruff",
+    "build",
+    "twine",
+]
+
+[project.scripts]
+easy-etl-pg = "easy_etl_pg.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/ItsM0rty/easy-etl-pg"
+Issues = "https://github.com/ItsM0rty/easy-etl-pg/issues"
+Changelog = "https://github.com/ItsM0rty/easy-etl-pg/blob/main/CHANGELOG.md"
+
+[tool.hatch.version]
+path = "src/easy_etl_pg/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/easy_etl_pg"]
+
+# Explicit allowlist: nothing outside these paths can ship, even without a git repo.
+[tool.hatch.build.targets.sdist]
+only-include = [
+    "src/easy_etl_pg",
+    "tests",
+    "examples",
+    "README.md",
+    "LICENSE",
+    "NOTICE",
+    "CHANGELOG.md",
+    "pyproject.toml",
+]
+# Defensive: never ship these even if they appear inside an allowed path.
+exclude = [
+    "/private",
+    "/env",
+    "*.log",
+    "__pycache__",
+    "*.pyc",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+extend-exclude = ["private", "env"]

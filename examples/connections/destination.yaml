@@ -1,0 +1,7 @@
+# Destination database (written to). Credentials come from environment variables.
+database:
+  host: ${DEST_DB_HOST:-localhost}
+  port: ${DEST_DB_PORT:-5432}
+  name: ${DEST_DB_NAME}
+  username: ${DEST_DB_USER}
+  password: ${DEST_DB_PASSWORD}

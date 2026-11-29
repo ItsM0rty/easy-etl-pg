@@ -1,0 +1,8 @@
+# Source database (read only). Credentials come from environment variables.
+# ${VAR} must be set; ${VAR:-default} falls back to the default.
+database:
+  host: ${SOURCE_DB_HOST:-localhost}
+  port: ${SOURCE_DB_PORT:-5432}
+  name: ${SOURCE_DB_NAME}
+  username: ${SOURCE_DB_USER}
+  password: ${SOURCE_DB_PASSWORD}

@@ -1,0 +1,41 @@
+# Source table "users" -> destination table "customers".
+source_table: users
+destination_table: customers
+primary_key: user_id            # key column in the source table
+destination_primary_key: id     # key column in the destination (used for ID mapping)
+
+# Upsert on the destination key: existing rows are updated, new rows inserted.
+conflict_strategy: update
+conflict_columns: [id]
+
+mappings:
+  - source_field: user_id
+    destination_field: id
+  - source_field: email_address
+    destination_field: email
+    transform: normalize_email      # built-in
+  - source_field: full_name
+    destination_field: name
+    transform: trim
+  - source_field: country_code
+    destination_field: country
+    transform: normalize_country    # custom (examples/custom_transformers.py)
+    default: unknown                # used when the source value is NULL
+  - source_field: is_banned
+    destination_field: is_active
+    transform: invert_boolean
+  - destination_field: account_type
+    constant: standard
+
+# Rules are keyed by DESTINATION field name, each with a mapping of rule: config.
+validation:
+  id:
+    required: true
+    type: int
+  email:
+    required: true
+    format: email
+    unique: true
+  name:
+    required: true
+    length: {max: 100}

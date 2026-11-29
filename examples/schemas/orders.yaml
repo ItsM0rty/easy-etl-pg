@@ -1,0 +1,56 @@
+# Source table "orders" -> destination table "orders".
+source_table: orders
+destination_table: orders
+primary_key: order_id
+destination_primary_key: id
+
+# Load "users" first. Names here are SOURCE table names.
+depends_on: [users]
+
+# Skip rows whose primary key already exists in the destination.
+conflict_strategy: ignore
+conflict_columns: [id]
+
+# Extraction (all optional). where_clause is raw SQL: trusted input only.
+extract_filters:
+  is_deleted: false
+where_clause: "created_at >= '2020-01-01'"
+
+mappings:
+  - source_field: order_id
+    destination_field: id
+  - source_field: user_id
+    destination_field: customer_id
+  - source_field: status_code
+    destination_field: status
+    enum: {P: pending, S: shipped, D: delivered, C: cancelled}
+    enum_default: unknown
+  - source_field: total
+    destination_field: total_amount
+    transform: to_float_or_null
+  - source_field: total
+    destination_field: is_large_order
+    transform: to_float_or_null
+    condition: {field: total, op: gte, value: 1000, then: true, else: false}
+  - source_field: created_at
+    destination_field: created_at
+
+# Replace the source user id in customer_id with the destination id,
+# using the ID mappings recorded while "users" was loaded.
+relations:
+  - source_field: customer_id     # a field of the MAPPED row
+    target_field: customer_id
+    source_table: users           # source table that owns the key
+    destination_table: customers
+
+validation:
+  id:
+    required: true
+  customer_id:
+    required: true
+  status:
+    enum: [pending, shipped, delivered, cancelled]
+  total_amount:
+    required: true
+    type: number
+    min: 0

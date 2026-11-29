@@ -1,0 +1,9 @@
+# Reference data loaded straight into the destination (no source database read).
+destination_table: order_statuses
+conflict_strategy: ignore       # ignore | update | replace (overrides --seed-strategy)
+conflict_columns: [code]        # overrides --seed-columns
+data:
+  - {code: pending, label: Pending}
+  - {code: shipped, label: Shipped}
+  - {code: delivered, label: Delivered}
+  - {code: cancelled, label: Cancelled}
