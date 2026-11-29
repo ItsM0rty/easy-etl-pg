@@ -6,7 +6,7 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-11-29
 
 ### Added
 - Initial release: YAML-configured PostgreSQL-to-PostgreSQL ETL / data migration.
