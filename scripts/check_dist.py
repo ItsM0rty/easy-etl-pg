@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Fail if built distributions contain files that must never ship.
 
 Usage: python scripts/check_dist.py [DIST_DIR]   (default: dist)
