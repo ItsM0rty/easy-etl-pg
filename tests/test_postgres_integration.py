@@ -90,3 +90,327 @@ def test_replace_rows_rolls_back_delete_when_insert_fails(db):
 
     assert db.replace_rows(table, [{"id": 1, "name": "new"}], ["id"]) == 1
     assert db.fetch(f"SELECT name FROM {table} WHERE id = 1")[0]["name"] == "new"
+
+
+# ---- destination key lookups match by the database ------------------------------
+
+def _loader_schema(table, strategy, columns):
+    return {"destination_table": table, "conflict_strategy": strategy, "conflict_columns": columns}
+
+
+@pytest.mark.parametrize("sql_type, existing, value", [
+    ("date", "2020-01-02", "2020-01-02"),
+    ("timestamptz", "2020-01-02 10:00:00+05:45", "2020-01-02 10:00:00+05:45"),
+    ("int", 5, "5"),
+    ("numeric(10,2)", "5.13", "5.126"),
+    ("char(5)", "ab", "ab"),
+    ("uuid", "00000000-0000-0000-0000-00000000000a", "00000000-0000-0000-0000-00000000000A"),
+    ("boolean", True, "t"),
+])
+def test_skipped_row_gets_the_existing_key_for_any_conflict_column_type(db, sql_type, existing, value):
+    from easy_etl_pg import Loader
+    table = f"{db.schema}.lk"
+    db.execute(f"CREATE TABLE {table} (id int PRIMARY KEY, k {sql_type} UNIQUE)")
+    db.bulk_insert(table, [{"id": 500, "k": existing}])
+    res = Loader(db).load_batch([{"id": 2, "k": value}], _loader_schema(table, "ignore", ["k"]))
+    assert res["destination_ids"] == [500] and res["skipped"] == 1
+
+
+def test_lookup_works_through_a_domain_and_a_composite_key_with_a_date(db):
+    from easy_etl_pg import Loader
+    db.execute(f"CREATE DOMAIN {db.schema}.code AS varchar(3) CHECK (VALUE <> 'bad')")
+    table = f"{db.schema}.lk"
+    db.execute(f"CREATE TABLE {table} (id int PRIMARY KEY, c {db.schema}.code, d date, UNIQUE (c, d))")
+    db.bulk_insert(table, [{"id": 500, "c": "ab", "d": "2020-01-02"}])
+    rows = [{"id": 1, "c": "ab", "d": "2020-01-02"}, {"id": 2, "c": "x", "d": None}]
+    res = Loader(db).load_batch(rows, _loader_schema(table, "ignore", ["c", "d"]))
+    assert res["destination_ids"] == [500, 2] and (res["inserted"], res["skipped"]) == (1, 1)
+
+
+@pytest.mark.parametrize("strategy", ["update", "replace"])
+@pytest.mark.parametrize("sql_type, pair", [
+    ("date", ("2020-01-02", __import__("datetime").date(2020, 1, 2))),
+    ("int", (5, "5")),
+    ("char(5)", ("ab", "ab   ")),
+])
+def test_equivalent_duplicate_keys_map_to_the_row_that_exists(db, strategy, sql_type, pair):
+    from easy_etl_pg import Loader
+    table = f"{db.schema}.lk"
+    db.execute(f"CREATE TABLE {table} (id int PRIMARY KEY, k {sql_type} UNIQUE, v int)")
+    rows = [{"id": 1, "k": pair[0], "v": 1}, {"id": 2, "k": pair[1], "v": 2}]
+    res = Loader(db).load_batch(rows, _loader_schema(table, strategy, ["k"]))
+    final = [r["id"] for r in db.fetch(f"SELECT id FROM {table}")]
+    assert len(final) == 1 and res["destination_ids"] == [final[0], final[0]]
+
+
+# ---- names, generated keys and JSON (items from the known-limits work) ----------------
+
+ODD_TABLES = ['"Order Tbl:%x"', '"select"', '"user"', '"q""t"', '"Mixed Case"']
+
+
+@pytest.mark.parametrize("quoted", [False, True])
+@pytest.mark.parametrize("strategy", ["ignore", "update", "replace", "insert"])
+def test_odd_names_work_with_every_strategy(db, strategy, quoted):
+    from easy_etl_pg import Loader, Seeder, SequenceResetter
+    q = (lambda c: f'"{c}"') if quoted else (lambda c: c)
+    for name in ODD_TABLES:
+        table = f"{db.schema}.{name}"
+        db.execute(
+            f'CREATE TABLE {table} ("UserID" serial PRIMARY KEY, "Email Addr" text UNIQUE, '
+            '"Select" text, "p%s:c" int, "\u00dcn\u00ef" text, "A" int, "B" int, UNIQUE ("A", "B"))'
+        )
+        key, mail, sel = q("UserID"), q("Email Addr"), q("Select")
+        schema = {"destination_table": table, "conflict_strategy": strategy,
+                  "destination_primary_key": key, "conflict_columns": [key]}
+        rows = [{key: i, mail: f"e{i}", sel: "s", q("p%s:c"): i, q("\u00dcn\u00ef"): "x"} for i in (1, 2, 3)]
+        assert Loader(db).load_batch(rows, schema)["destination_ids"] == [1, 2, 3]
+        if strategy != "insert":
+            res = Loader(db).load_batch([{**r, sel: "new"} for r in rows], schema)
+            assert res["failed"] == 0 and res["destination_ids"] == [1, 2, 3]
+            got = db.fetch(f'SELECT "Select" AS s FROM {table} WHERE "UserID" = 1')[0]["s"]
+            assert got == ("s" if strategy == "ignore" else "new")
+            # composite conflict key over mixed-case columns, with a text key cast to int
+            comp = {**schema, "conflict_columns": [q("A"), q("B")]}
+            db.execute(f"TRUNCATE {table} RESTART IDENTITY")
+            Loader(db).load_batch([{mail: "x1", q("A"): 1, q("B"): 1}], comp)
+            ids = Loader(db).load_batch([{mail: "x1b", q("A"): "1", q("B"): "1"}, {mail: "x2", q("A"): 2, q("B"): 2}],
+                                        comp)["destination_ids"]
+            assert ids[1] is not None and ids[0] != ids[1]
+            assert ids[0] == (2 if strategy == "replace" else 1)  # replace deletes, then inserts a new row
+            assert db.fetch(f'SELECT "Email Addr" AS m FROM {table} WHERE "UserID" = {ids[0]}')[0]["m"] == (
+                "x1b" if strategy != "ignore" else "x1")
+        db.execute(f"TRUNCATE {table} RESTART IDENTITY")
+        db.bulk_insert(table, [{key: 50, mail: "m"}])
+        assert SequenceResetter(db).reset_sequences([table])["success"] == [(table, 51)]
+        assert Seeder(db).seed_table(table, [{key: 60, mail: "s"}], strategy, [key]) == {"inserted": 1, "failed": 0}
+
+
+def test_two_real_names_for_one_configured_name_are_an_error(db):
+    from easy_etl_pg import Loader
+    from easy_etl_pg.database.identifiers import AmbiguousNameError
+    table = f"{db.schema}.amb"
+    db.execute(f'CREATE TABLE {table} (id serial PRIMARY KEY, userid int, "UserID" int)')
+    schema = {"destination_table": table}
+    with pytest.raises(AmbiguousNameError):
+        Loader(db).load_batch([{"UserID": 1}], schema)
+    assert Loader(db).load_batch([{'"UserID"': 1}, {"userid": 2}], schema)["inserted"] == 2
+    assert db.fetch(f'SELECT userid, "UserID" AS u FROM {table} ORDER BY id') == [
+        {"userid": None, "u": 1}, {"userid": 2, "u": None}]
+    db.execute(f'CREATE TABLE {db.schema}.sp (id serial PRIMARY KEY, name text)')
+    with pytest.raises(AmbiguousNameError):
+        Loader(db).load_batch([{"Name": "a", "name": "b"}], {"destination_table": f"{db.schema}.sp"})
+    db.execute(f'CREATE TABLE {db.schema}.t2 (id int)')
+    db.execute(f'CREATE TABLE {db.schema}."T2" (id int)')
+    with pytest.raises(AmbiguousNameError):
+        db.table_sql(f"{db.schema}.T2")
+    assert db.table_sql(f'{db.schema}."T2"').endswith('."T2"') and db.table_sql(f"{db.schema}.t2").endswith('."t2"')
+
+
+def test_views_partitions_and_a_table_dropped_and_recreated(db):
+    from easy_etl_pg import Loader
+    s = db.schema
+    db.execute(f"CREATE TABLE {s}.base (id int PRIMARY KEY, v text)")
+    db.execute(f"CREATE VIEW {s}.vw AS SELECT id, v FROM {s}.base")
+    assert Loader(db).load_batch([{"id": 1, "v": "x"}], {"destination_table": f"{s}.vw"})["inserted"] == 1
+    db.execute(f"CREATE TABLE {s}.parted (id int, k int, v text, PRIMARY KEY (id, k)) PARTITION BY RANGE (k)")
+    db.execute(f"CREATE TABLE {s}.parted_1 PARTITION OF {s}.parted FOR VALUES FROM (0) TO (100)")
+    schema = {"destination_table": f"{s}.parted", "conflict_strategy": "update", "conflict_columns": ["id", "k"]}
+    assert Loader(db).load_batch([{"id": 1, "k": 5, "v": "a"}, {"id": 1, "k": 5, "v": "b"}], schema)["failed"] == 0
+    assert db.fetch(f"SELECT v FROM {s}.parted")[0]["v"] == "b"
+    # the same Loader and database object see a table that was dropped and recreated with other types
+    loader = Loader(db)
+    db.execute(f"CREATE TABLE {s}.rc (id int PRIMARY KEY, j json)")
+    assert loader.load_batch([{"id": 1, "j": 5}], {"destination_table": f"{s}.rc"})["inserted"] == 1
+    db.execute(f"DROP TABLE {s}.rc")
+    db.execute(f"CREATE TABLE {s}.rc (id int PRIMARY KEY, j text)")
+    assert loader.load_batch([{"id": 1, "j": "5"}], {"destination_table": f"{s}.rc"})["inserted"] == 1
+    db.execute(f"DROP TABLE {s}.rc")
+    db.execute(f"CREATE TABLE {s}.rc (id int PRIMARY KEY, j jsonb)")
+    assert loader.load_batch([{"id": 1, "j": True}], {"destination_table": f"{s}.rc"})["inserted"] == 1
+    assert db.fetch(f"SELECT j::text AS t FROM {s}.rc")[0]["t"] == "true"
+
+
+def test_catalogue_lookups_are_bounded_for_a_plain_load(db):
+    from sqlalchemy import event
+
+    from easy_etl_pg import Loader
+    table = f"{db.schema}.cnt"
+    db.execute(f"CREATE TABLE {table} (id serial PRIMARY KEY, n int, j jsonb, marker text UNIQUE)")
+    seen = []
+    event.listen(db.engine, "before_cursor_execute",
+                 lambda conn, cursor, statement, *a: seen.append(statement) if "to_regclass" in statement else None)
+    rows = [{"n": i, "j": i, "marker": f"m{i}"} for i in range(200)]
+    Loader(db, batch_size=1000).load_batch(rows, {"destination_table": table})
+    assert len(seen) <= 2  # one lookup for the batch, not one per row
+    seen.clear()
+    Loader(db).load_batch([{"n": 1, "marker": "m0"}] + rows[1:3], {"destination_table": table})  # row 0 fails
+    assert len(seen) <= 2  # the row-by-row fallback reuses it
+
+
+KEY_DEFINITIONS = {
+    "serial": "id serial PRIMARY KEY",
+    "always": "id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY",
+    "by_default": "id int GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY",
+    "uuid": "id uuid DEFAULT gen_random_uuid() PRIMARY KEY",
+}
+
+
+def _marker(db, table, key):
+    return db.fetch(f"SELECT marker FROM {table} WHERE id = :i", {"i": key})[0]["marker"]
+
+
+@pytest.mark.parametrize("kind", list(KEY_DEFINITIONS))
+@pytest.mark.parametrize("strategy", ["ignore", "update", "insert"])
+def test_generated_keys_are_matched_to_their_rows_and_known_ids_prevent_duplicates(db, kind, strategy):
+    from easy_etl_pg import Loader
+    table = f"{db.schema}.g"
+    db.execute(f"CREATE TABLE {table} ({KEY_DEFINITIONS[kind]}, marker text UNIQUE, v text)")
+    schema = {"destination_table": table, "conflict_strategy": strategy}
+    rows = [{"marker": f"m{i}", "v": "a"} for i in range(5)]
+    res = Loader(db).load_batch(rows, schema, known_ids=[None] * 5)
+    ids = res["destination_ids"]
+    assert res["inserted"] == 5 and [_marker(db, table, i) for i in ids] == [r["marker"] for r in rows]
+    if strategy == "insert":
+        return
+    # a rerun with the saved ids (as text, like a state file) makes no second row
+    again = Loader(db).load_batch([{**r, "v": "b"} for r in rows], schema, known_ids=[str(i) for i in ids])
+    assert again["destination_ids"] == ids
+    assert (again["inserted"], again["skipped"]) == ((5, 0) if strategy == "update" else (0, 5))
+    assert db.fetch(f"SELECT count(*) AS n FROM {table} WHERE v = 'b'")[0]["n"] == (5 if strategy == "update" else 0)
+    db.execute(f"DELETE FROM {table} WHERE marker = 'm0'")
+    later = Loader(db).load_batch([{"marker": "m0"}, {"marker": "m1"}], schema, known_ids=[ids[0], ids[1]])
+    assert later["destination_ids"][1] == ids[1] and later["destination_ids"][0] != ids[0]
+    assert _marker(db, table, later["destination_ids"][0]) == "m0"
+    dup = Loader(db).load_batch([{"marker": "d1"}, {"marker": "d2"}], schema, known_ids=["no-such", "no-such"]
+                                if kind == "uuid" else [9999, 9999])
+    assert db.fetch(f"SELECT count(*) AS n FROM {table} WHERE marker IN ('d1', 'd2')")[0]["n"] == 1
+    assert dup["destination_ids"][0] == dup["destination_ids"][1]
+
+
+def test_generated_keys_with_triggers_mixed_rows_failures_and_concurrent_deletes(db):
+    import threading
+    import time
+
+    from easy_etl_pg import Loader
+    table = f"{db.schema}.tg"
+    db.execute(f"CREATE TABLE {table} (id serial PRIMARY KEY, marker text UNIQUE, v text)")
+    db.execute(
+        f"CREATE FUNCTION {db.schema}.tgf() RETURNS trigger AS $$ BEGIN "
+        "IF NEW.v = 'skip' THEN RETURN NULL; END IF; NEW.v := upper(NEW.v); RETURN NEW; END $$ LANGUAGE plpgsql"
+    )
+    db.execute(f"CREATE TRIGGER t1 BEFORE INSERT ON {table} FOR EACH ROW EXECUTE FUNCTION {db.schema}.tgf()")
+    schema = {"destination_table": table}
+    res = Loader(db).load_batch([{"marker": "a", "v": "x"}, {"marker": "b", "v": "skip"}, {"marker": "c", "v": "z"}], schema)
+    assert (res["inserted"], res["skipped"], res["failed"]) == (2, 1, 0)   # the suppressed row is not inserted
+    ids = res["destination_ids"]
+    assert ids[1] is None and [_marker(db, table, ids[0]), _marker(db, table, ids[2])] == ["a", "c"]
+    assert db.fetch(f"SELECT v FROM {table} WHERE marker = 'a'")[0]["v"] == "X"
+    # rows with and without a key in one batch; a failed middle row only fails itself
+    mixed = Loader(db).load_batch(
+        [{"id": 900, "marker": "k", "v": "1"}, {"marker": "g", "v": "2"}, {"marker": "g", "v": "3"}, {"marker": "h", "v": "4"}],
+        schema)
+    assert (mixed["inserted"], mixed["failed"]) == (3, 1) and mixed["destination_ids"][0] == 900
+    assert mixed["destination_ids"][2] is None
+    assert [_marker(db, table, mixed["destination_ids"][i]) for i in (1, 3)] == ["g", "h"]
+    # an update never turns into a skip when the known row is being deleted at the same time
+    kid = mixed["destination_ids"][1]
+    results = {}
+    with db.engine.connect() as holder:
+        holder.exec_driver_sql(f"DELETE FROM {table} WHERE id = {kid}")  # not committed yet
+        worker = threading.Thread(target=lambda: results.update(
+            r=Loader(db).load_batch([{"marker": "g", "v": "5"}], {**schema, "conflict_strategy": "update"},
+                                    known_ids=[kid])))
+        worker.start()
+        time.sleep(1)
+        assert worker.is_alive()   # the existence check waits for the delete
+        holder.commit()
+        worker.join(15)
+    assert results["r"]["inserted"] == 1 and results["r"]["destination_ids"][0] != kid
+    assert db.fetch(f"SELECT v FROM {table} WHERE marker = 'g'")[0]["v"] == "5"
+
+
+JSON_VALUES = [
+    "123", "true", "null", '""', "{}", "[]", '"abc"', r'"he said \"hi\""', r'"é 中"',
+    "1.5", "-1.5e-7", '"123"', '"null"', '"true"', '[1,"a",null]', '{"a":"b","n":null}',
+    "1.00000000000000000001", "12345678901234567890.12345678901234567890", '"a:b %s :c"',
+]
+
+
+@pytest.mark.parametrize("kind", ["json", "jsonb"])
+@pytest.mark.parametrize("transform", [False, True])
+def test_json_values_copy_exactly_through_the_runner(db, tmp_path, kind, transform):
+    import yaml
+    from conftest import FakeConnections
+
+    from easy_etl_pg import MigrationRunner
+    s = db.schema
+    db.execute(f"CREATE TABLE {s}.src (id int PRIMARY KEY, j {kind}, arr {kind}[])")
+    db.execute(f"CREATE TABLE {s}.dst (id int PRIMARY KEY, j {kind}, arr {kind}[])")
+    db.execute(f"CREATE TABLE {s}.dst_text (id int PRIMARY KEY, t text, v varchar(60))")
+    for i, value in enumerate(JSON_VALUES):
+        db.execute(f"INSERT INTO {s}.src VALUES (:i, CAST(:v AS {kind}), ARRAY[CAST(:v AS {kind})])", {"i": i, "v": value})
+    schemas = tmp_path / "schemas"
+    schemas.mkdir()
+    extra = {"transform": "same"} if transform else {}
+
+    def mapping(name):
+        return {"source_field": name, "destination_field": name, **(extra if name == "j" else {})}
+
+    (schemas / "a.yaml").write_text(yaml.safe_dump({
+        "source_table": f"{s}.src", "destination_table": f"{s}.dst", "primary_key": "id",
+        "mappings": [mapping("id"), mapping("j"), mapping("arr")]}))
+    runner = MigrationRunner(FakeConnections(db, db), schema_dir=str(schemas), log_dir=str(tmp_path / "logs"),
+                             state_dir=str(tmp_path / "state"), batch_size=4)
+    runner.register_transformer("same", lambda value: value)
+    stats = runner.run_migration()
+    assert stats["failed_tables"] == [] and stats["total_rows_inserted"] == len(JSON_VALUES)
+    # compare in SQL: same value, same jsonb_typeof (a top-level JSON null becomes SQL NULL by design)
+    bad = db.fetch(
+        f"SELECT s.id FROM {s}.src s JOIN {s}.dst d USING (id) WHERE s.id <> {JSON_VALUES.index('null')} AND NOT ("
+        "s.j::jsonb = d.j::jsonb AND jsonb_typeof(s.j::jsonb) = jsonb_typeof(d.j::jsonb) "
+        "AND s.arr::jsonb[] = d.arr::jsonb[])")
+    assert bad == []
+    assert db.fetch(f"SELECT j IS NULL AS n FROM {s}.dst WHERE id = {JSON_VALUES.index('null')}")[0]["n"] is True
+    # JSON strings copied into text columns arrive as plain text
+    strings = [v for v in JSON_VALUES if v.startswith('"')]
+    db.execute(f"CREATE TABLE {s}.src_s (id int PRIMARY KEY, j {kind})")
+    for i, value in enumerate(strings):
+        db.execute(f"INSERT INTO {s}.src_s VALUES (:i, CAST(:v AS {kind}))", {"i": i, "v": value})
+    (schemas / "a.yaml").unlink()
+    (schemas / "b.yaml").write_text(yaml.safe_dump({
+        "source_table": f"{s}.src_s", "destination_table": f"{s}.dst_text", "primary_key": "id",
+        "mappings": [mapping("id"), {"source_field": "j", "destination_field": "t", **extra},
+                     {"source_field": "j", "destination_field": "v", **extra}]}))
+    runner = MigrationRunner(FakeConnections(db, db), schema_dir=str(schemas), log_dir=str(tmp_path / "logs2"),
+                             state_dir=str(tmp_path / "state2"))
+    runner.register_transformer("same", lambda value: value)
+    assert runner.run_migration()["failed_tables"] == []
+    bad = db.fetch(f"SELECT s.id FROM {s}.src_s s JOIN {s}.dst_text d USING (id) "
+                   "WHERE d.t IS DISTINCT FROM (s.j::jsonb #>> '{}') OR d.v IS DISTINCT FROM (s.j::jsonb #>> '{}')")
+    assert bad == []
+
+
+def test_json_scalars_load_into_json_columns_without_dicts_and_in_the_fallback(db):
+    from easy_etl_pg import Loader
+    table = f"{db.schema}.sc"
+    db.execute(f"CREATE TABLE {table} (id int PRIMARY KEY, j jsonb NOT NULL, ja json[], d jsonb)")
+    rows = [{"id": 1, "j": True}, {"id": 2, "j": None}, {"id": 3, "j": 7, "ja": [1.5, False], "d": 2}]
+    res = Loader(db).load_batch(rows, {"destination_table": table})   # row 2 fails, the rest use the fallback
+    assert (res["inserted"], res["failed"]) == (2, 1)
+    got = {r["id"]: r for r in db.fetch(f"SELECT id, j::text AS j, ja::text AS ja, d::text AS d FROM {table}")}
+    assert got[1]["j"] == "true" and got[3]["j"] == "7" and got[3]["ja"] == "{1.5,false}" and got[3]["d"] == "2"
+
+
+def test_json_strings_are_read_as_json_string_only_on_this_librarys_connections(db):
+    from easy_etl_pg.database.jsonvalues import JsonString
+    row = db.fetch("SELECT '\"x\"'::jsonb AS a, '\"y\"'::json AS b, ARRAY['\"z\"'::jsonb] AS c, "
+                   "'[\"n\"]'::jsonb AS d, '5'::jsonb AS e")[0]
+    assert type(row["a"]) is JsonString and type(row["b"]) is JsonString and type(row["c"][0]) is JsonString
+    assert type(row["d"][0]) is str and row["e"] == 5
+    import psycopg
+    with db.engine.connect() as conn:
+        other = psycopg.connect(**{**conn.connection.dbapi_connection.info.get_parameters(), "password": db.config["password"]})
+    try:
+        assert type(other.execute("SELECT '\"x\"'::jsonb").fetchone()[0]) is str
+    finally:
+        other.close()

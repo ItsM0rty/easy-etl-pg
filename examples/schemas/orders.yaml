@@ -42,6 +42,8 @@ relations:
     target_field: customer_id
     source_table: users           # source table that owns the key
     destination_table: customers
+    on_missing: reject            # a row whose user was not loaded is rejected (default)
+                                  # other values: error, "null" (quoted)
 
 validation:
   id:

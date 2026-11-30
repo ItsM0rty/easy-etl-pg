@@ -5,9 +5,9 @@ A small users/orders migration: `users` loads into `customers`, and `orders`
 
 | Path | What it shows |
 |---|---|
-| `connections/source.yaml`, `connections/destination.yaml` | Connections from environment variables only. |
+| `connections/source.yaml`, `connections/destination.yaml` | Connections from environment variables only, with an optional `connect_timeout`. |
 | `schemas/users.yaml` | Mappings, built-in and custom transforms, constant, default, upsert, validation. |
-| `schemas/orders.yaml` | `depends_on`, `relations`, enum, condition, filters, validation. |
+| `schemas/orders.yaml` | `depends_on`, `relations` with `on_missing`, enum, condition, filters, validation. |
 | `seeds/order_statuses.yaml` | Reference data for `--seed`. |
 | `custom_transformers.py` | Two custom transformers (one- and four-argument forms). |
 
@@ -19,7 +19,7 @@ These files describe tables that must already exist. Back up the destination
 database first, and use throwaway databases for a first try. Set the
 `SOURCE_DB_NAME`, `SOURCE_DB_USER`, `SOURCE_DB_PASSWORD`, `DEST_DB_NAME`,
 `DEST_DB_USER` and `DEST_DB_PASSWORD` environment variables (optional:
-`*_HOST`, `*_PORT`), then run from the directory that contains `examples`:
+`*_HOST`, `*_PORT`, `*_CONNECT_TIMEOUT` in seconds), then run from the directory that contains `examples`:
 
 ```bash
 easy-etl-pg --config-dir examples/connections --schema-dir examples/schemas --seed-dir examples/seeds --log-dir run_logs --state-dir run_state --transformer-modules examples/custom_transformers.py --dry-run

@@ -2,6 +2,7 @@
 
 import json
 
+import pytest
 import yaml
 from conftest import FakeConnections, RecordingDB
 
@@ -27,10 +28,13 @@ def test_id_mapper_round_trip(tmp_path):
     assert IDMapper(str(path)).get_all_mappings("users") == {}
 
 
-def test_id_mapper_survives_corrupt_file(tmp_path):
+def test_id_mapper_refuses_corrupt_file(tmp_path):
+    # a corrupt file used to be reset silently (and overwritten by the next save)
     p = tmp_path / "ids.json"
     p.write_text("{not json")
-    assert IDMapper(str(p)).mappings == {}
+    with pytest.raises(ValueError, match="ids.json"):
+        IDMapper(str(p))
+    assert p.read_text() == "{not json"
 
 
 def test_migration_state_round_trip(tmp_path):
@@ -72,8 +76,9 @@ def setup_pipeline(tmp_path, make_db, extra_users=()):
             {"source_field": "order_id", "destination_field": "id"},
             {"source_field": "user_id", "destination_field": "owner_id"},
             {"source_field": "total", "destination_field": "total"}],
+        # an unknown parent loads with NULL (the default, "reject", would drop the row)
         "relations": [{"source_field": "owner_id", "source_table": "users",
-                       "destination_table": "app_users"}],
+                       "destination_table": "app_users", "on_missing": "null"}],
     }))
     (schemas / "users.yaml").write_text(yaml.safe_dump({
         "source_table": "users", "destination_table": "app_users", "primary_key": "user_id",

@@ -56,7 +56,7 @@ jobs:
         with:
           python-version: "3.13"
       - run: pip install -e ".[dev]"
-      - run: pytest tests/test_postgres_integration.py
+      - run: pytest tests/test_postgres_integration.py tests/test_postgres_incremental.py
 
   build:
     runs-on: ubuntu-latest

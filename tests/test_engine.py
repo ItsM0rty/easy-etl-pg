@@ -264,7 +264,7 @@ def test_loader_ignore_update_plain_and_replace_modes():
     assert kwargs_of(db) == {"conflict_columns": ["id"], "update_columns": ["name"]}
 
     db = RecordingDB()
-    Loader(db).load_batch(ROWS, {"destination_table": "t", "conflict_strategy": "append"})
+    Loader(db).load_batch(ROWS, {"destination_table": "t", "conflict_strategy": "insert"})
     assert kwargs_of(db) == {}
 
     db = RecordingDB()
@@ -278,7 +278,8 @@ def test_loader_ignore_update_plain_and_replace_modes():
 def test_loader_falls_back_to_rows_and_counts_failures():
     db = RecordingDB(fail_batches=True, fail_values={2})
     res = Loader(db).load_batch(ROWS + [{"id": 3, "name": "c"}], {"destination_table": "t"})
-    assert res == {"inserted": 2, "failed": 1, "skipped": 0}
+    assert {k: res[k] for k in ("inserted", "failed", "skipped")} == {"inserted": 2, "failed": 1, "skipped": 0}
+    assert res["destination_ids"] == [1, None, 3]
 
 
 def test_loader_requires_table_and_handles_empty():

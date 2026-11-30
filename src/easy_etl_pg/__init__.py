@@ -19,7 +19,7 @@ from .engine.validator import Validator
 from .state.id_mapper import IDMapper
 from .state.migration_state import MigrationState
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "ConnectionManager",

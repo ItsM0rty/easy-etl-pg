@@ -139,13 +139,16 @@ def test_incremental_order_by_is_table_qualified():
                 return [{"column_name": "id", "data_type": "integer"},
                         {"column_name": "updated_at", "data_type": "timestamp without time zone"}]
             queries.append(" ".join(query.split()))
+            if "AS etl_ub" in query:  # the upper bound query: there is something to read
+                return [{"etl_ub": "2024-01-01T00:00:00"}]
             return []
 
     schema = {"source_table": "events", "primary_key": "id"}
     list(Extractor(Src(), chunk_size=5).extract_chunked(
         schema, order_by=["id"], incremental=True, incremental_column="updated_at"))
-    assert "ORDER BY events.updated_at" in queries[0]
-    assert queries[0].index("events.updated_at") < queries[0].index("events.id")
+    # The page query orders by the stored columns (qualified), not by the text outputs.
+    page = next(q for q in queries if "ORDER BY events.updated_at, events.id" in q)
+    assert "LIMIT 5" in page and "OFFSET" not in page
 
 
 def test_checkpoint_not_advanced_when_rows_fail_to_load(tmp_path, make_db):
