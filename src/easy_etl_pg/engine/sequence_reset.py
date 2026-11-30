@@ -6,6 +6,8 @@ must come from trusted input (e.g. a table list file you control).
 
 import logging
 
+from ..database.identifiers import escape_colons
+
 
 class SequenceResetter:
     """
@@ -58,6 +60,8 @@ class SequenceResetter:
         The sequence is never moved backwards, and any lookup failure is raised
         instead of being treated as zero.
         """
+        # One resolved name for the whole reset: quoted, schema and search_path as in SQL.
+        table = self._resolve(table)
         column = self._get_id_column(table)
         if not column:
             raise ValueError(f"No 'id' column or single-column primary key found for table: {table}")
@@ -76,6 +80,15 @@ class SequenceResetter:
         self._set_sequence_value(sequence_name, new_value)
 
         return new_value
+
+    def _resolve(self, table: str) -> str:
+        """The table as quoted identifier text (a bound value, never SQL text)."""
+        func = getattr(self.destination, "table_name", None)
+        return func(table) if callable(func) else table
+
+    def _table_sql(self, table: str) -> str:
+        """``table`` (already resolved) as SQL text."""
+        return escape_colons(table)
 
     def _get_id_column(self, table: str) -> str | None:
         """Return 'id' if the table has it, otherwise its single-column primary key."""
@@ -130,13 +143,17 @@ class SequenceResetter:
 
     def _get_max_id(self, table: str, column: str) -> int:
         """Get the maximum ID in the table (0 only when the table is empty)."""
-        quoted = '"' + column.replace('"', '""') + '"'
-        result = self.destination.fetch(f"SELECT COALESCE(MAX({quoted}), 0) AS max_id FROM {table}")
+        quoted = escape_colons('"' + column.replace('"', '""') + '"')
+        result = self.destination.fetch(
+            f"SELECT COALESCE(MAX({quoted}), 0) AS max_id FROM {self._table_sql(table)}"
+        )
         return int(result[0]["max_id"])
 
     def _get_next_value(self, sequence_name: str) -> int:
         """Get the lowest value the next nextval() call could return."""
-        result = self.destination.fetch(f"SELECT last_value, is_called FROM {sequence_name}")
+        result = self.destination.fetch(
+            f"SELECT last_value, is_called FROM {escape_colons(sequence_name)}"
+        )
         last_value = int(result[0]["last_value"])
         return last_value + 1 if result[0]["is_called"] else last_value
 

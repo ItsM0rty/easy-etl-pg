@@ -2,6 +2,7 @@
 
 import logging
 import os
+import re
 import subprocess
 import sys
 
@@ -45,7 +46,7 @@ def test_import_has_no_side_effects(tmp_path):
 
 
 def test_public_api_and_version():
-    assert easy_etl_pg.__version__ == "0.1.0"
+    assert re.fullmatch(r"\d+\.\d+\.\d+", easy_etl_pg.__version__)
     for name in PUBLIC:
         assert name in easy_etl_pg.__all__
         assert getattr(easy_etl_pg, name) is not None
@@ -57,7 +58,7 @@ def test_cli_help_and_version_do_not_connect(monkeypatch, capsys):
 
     monkeypatch.setattr(cli.ConnectionManager, "connect", boom)
     assert cli.main(["--version"]) == 0
-    assert "0.1.0" in capsys.readouterr().out
+    assert easy_etl_pg.__version__ in capsys.readouterr().out
     assert cli.main(["--help"]) == 0
     out = capsys.readouterr().out
     for flag in ("--tables", "--resume", "--dry-run", "--strict", "--stop-on-error",

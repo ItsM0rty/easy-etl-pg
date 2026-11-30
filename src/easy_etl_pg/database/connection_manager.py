@@ -8,7 +8,7 @@ from typing import Any
 
 import yaml
 
-from .postgres import PostgresDatabase
+from .postgres import PostgresDatabase, parse_connect_timeout
 
 logger = logging.getLogger(__name__)
 
@@ -70,7 +70,27 @@ class ConnectionManager:
             data = yaml.safe_load(f)
         if not isinstance(data, dict) or not isinstance(data.get("database"), dict):
             raise ConfigError(f"{path}: expected a top-level 'database' mapping")
-        return expand_env(data, source=str(path))
+        data = expand_env(data, source=str(path))
+        # YAML turns yes, 0123 or 12345 into a bool or number, which would
+        # silently become a different text. Values from ${VAR} are always text.
+        # Only the key name is reported, never the value.
+        for key in ("username", "password"):
+            value = data["database"].get(key)
+            if value is not None and not isinstance(value, str):
+                raise ConfigError(
+                    f"{path}: database.{key} was read as {type(value).__name__}, not text; "
+                    f"put it in quotes (for example {key}: \"...\")"
+                )
+        timeout = data["database"].get("connect_timeout")
+        if timeout is not None:
+            try:
+                data["database"]["connect_timeout"] = parse_connect_timeout(timeout)
+            except ValueError:
+                raise ConfigError(
+                    f"{path}: database.connect_timeout must be a whole number of seconds, "
+                    f"at least 1 (got a value of type {type(timeout).__name__})"
+                ) from None
+        return data
 
     def connect(self, source_path: str | None = None, dest_path: str | None = None):
         source_path = source_path or Path(self.config_dir) / "source.yaml"
@@ -79,8 +99,15 @@ class ConnectionManager:
         dest_config = self.load_yaml(dest_path)
         self.source = PostgresDatabase(source_config["database"])
         self.destination = PostgresDatabase(dest_config["database"])
-        self.source.connect()
-        self.destination.connect()
+        try:
+            self.source.connect()
+            self.destination.connect()
+        except BaseException:
+            # Do not leave the source pool open if the destination failed.
+            self.close()
+            self.source = None
+            self.destination = None
+            raise
 
     def close(self):
         """Dispose both connection pools."""

@@ -8,13 +8,60 @@ messages (which can quote offending field values) to the validation log, and
 ``log_row_sample`` writes whole source/destination rows to the data log.
 """
 
+import contextlib
 import json
 import logging
+import threading
 import traceback
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
+
+# (log directory, migration name) of every live MigrationLogger. A second
+# logger that asks for a name that is in use gets a numbered one, so two
+# loggers started in the same second never share per-migration files.
+_ACTIVE_NAMES: set[tuple[str, str]] = set()
+_ACTIVE_LOCK = threading.Lock()
+
+
+def safe_text(text: str, stream=None) -> str:
+    """Return ``text`` in a form ``stream`` can encode (never raises).
+
+    A Windows console on cp1252 cannot print many characters; those become
+    backslash escapes instead of an exception. Streams without an encoding
+    (for example StringIO) get the text unchanged.
+    """
+    encoding = getattr(stream, "encoding", None)
+    if not encoding:
+        return text
+    try:
+        text.encode(encoding)
+        return text
+    except UnicodeEncodeError:
+        return text.encode(encoding, errors="backslashreplace").decode(encoding, errors="replace")
+    except LookupError:
+        return text.encode("ascii", errors="backslashreplace").decode("ascii")
+
+
+class SafeStreamHandler(logging.StreamHandler):
+    """Stream handler that never fails on characters the console cannot show."""
+
+    def emit(self, record):
+        try:
+            message = safe_text(self.format(record), self.stream)
+            self.stream.write(message + self.terminator)
+            self.flush()
+        except Exception:  # noqa: BLE001
+            self.handleError(record)
+
+
+def _dumps(value: Any) -> str:
+    """json.dumps that copes with datetimes, Decimals, UUIDs and odd objects."""
+    try:
+        return json.dumps(value, default=str)
+    except (TypeError, ValueError):  # for example a circular structure
+        return json.dumps(repr(value))
 
 
 class MigrationLogger:
@@ -37,8 +84,11 @@ class MigrationLogger:
         self.log_dir = Path(log_dir)
         self.log_dir.mkdir(parents=True, exist_ok=True)
         
-        self.migration_name = migration_name or f"migration_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        requested = migration_name or f"migration_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        self._name_key: tuple[str, str] | None = None
+        self.migration_name = self._reserve_name(requested)
         self.start_time = datetime.now()
+        self._handlers: list[logging.Handler] = []
         
         # Setup loggers
         self.main_logger = self._setup_logger(
@@ -83,6 +133,18 @@ class MigrationLogger:
         self.log_info(f"Migration '{self.migration_name}' started")
         self.log_info(f"Log directory: {self.log_dir.absolute()}")
     
+    def _reserve_name(self, requested: str) -> str:
+        """Pick a migration name that no other live logger in this directory uses."""
+        directory = str(self.log_dir.resolve())
+        with _ACTIVE_LOCK:
+            name, number = requested, 1
+            while (directory, name) in _ACTIVE_NAMES:
+                number += 1
+                name = f"{requested}_{number}"
+            _ACTIVE_NAMES.add((directory, name))
+        self._name_key = (directory, name)
+        return name
+
     def _setup_logger(
         self,
         name: str,
@@ -91,12 +153,16 @@ class MigrationLogger:
         max_bytes: int,
         backup_count: int
     ) -> logging.Logger:
-        """Setup a logger with file and console handlers."""
-        logger = logging.getLogger(f"migration_{name}")
-        logger.setLevel(getattr(logging, level.upper()))
-        for old in list(logger.handlers):  # Remove (and close) existing handlers
-            old.close()
-            logger.removeHandler(old)
+        """Setup a logger with file and console handlers.
+
+        Each MigrationLogger owns its Logger objects (they are not looked up
+        by name), so two instances never share or close each other's handlers.
+        Records still propagate to the root logger.
+        """
+        logger = logging.Logger(  # noqa: LOG001 - deliberately not shared by name
+            f"migration_{name}", getattr(logging, level.upper())
+        )
+        logger.parent = logging.getLogger()
         
         # Create formatter
         formatter = logging.Formatter(
@@ -113,12 +179,14 @@ class MigrationLogger:
         )
         file_handler.setFormatter(formatter)
         logger.addHandler(file_handler)
+        self._handlers.append(file_handler)
         
         # Console handler (only for main logger)
         if name == "migration" and self.console:
-            console_handler = logging.StreamHandler()
+            console_handler = SafeStreamHandler()
             console_handler.setFormatter(formatter)
             logger.addHandler(console_handler)
+            self._handlers.append(console_handler)
         
         return logger
     
@@ -139,11 +207,9 @@ class MigrationLogger:
     
     def log_error(self, message: str, table: str | None = None, data: dict | None = None, exc_info: bool = False):
         """Log error level message."""
-        self.error_logger.error(
-            self._format_message(message, table, data),
-            exc_info=exc_info
-        )
-        self.main_logger.error(self._format_message(message, table, data))
+        formatted = self._format_message(message, table, data)
+        self.error_logger.error(formatted, exc_info=exc_info)
+        self.main_logger.error(formatted)
         
         # Track error statistics
         self.stats["total_errors"] += 1
@@ -165,16 +231,16 @@ class MigrationLogger:
         
         # Write to error log file
         with open(self.log_dir / f"error_details_{self.migration_name}.log", "a", encoding="utf-8") as f:
-            f.write(json.dumps(error_detail) + "\n")
+            f.write(_dumps(error_detail) + "\n")
     
     def log_table_start(self, table: str, total_rows: int | None = None):
         """Log the start of table migration."""
         message = f"Starting migration of table: {table}"
         if total_rows:
             message += f" (estimated {total_rows} rows)"
-        self.log_info(message, table=table)
-        
-        # Initialize table stats
+
+        # Initialize table stats before logging anything: logging a message
+        # for an unknown table creates an entry without a start time.
         if table not in self.stats["tables"]:
             self.stats["tables"][table] = {
                 "start_time": datetime.now().isoformat(),
@@ -186,6 +252,7 @@ class MigrationLogger:
                 "end_time": None,
                 "duration": None
             }
+        self.log_info(message, table=table)
     
     def log_table_progress(
         self,
@@ -199,18 +266,17 @@ class MigrationLogger:
         """Log progress for a table."""
         if table in self.stats["tables"]:
             stats = self.stats["tables"][table]
-            if rows_read is not None:
-                stats["rows_read"] = rows_read
-                self.stats["total_rows_read"] += rows_read
-            if rows_transformed is not None:
-                stats["rows_transformed"] = rows_transformed
-                self.stats["total_rows_transformed"] += rows_transformed
-            if rows_inserted is not None:
-                stats["rows_inserted"] = rows_inserted
-                self.stats["total_rows_inserted"] += rows_inserted
-            if rows_skipped is not None:
-                stats["rows_skipped"] = rows_skipped
-                self.stats["total_rows_skipped"] += rows_skipped
+            # The table values are absolute; the totals follow by the change,
+            # so reporting the same progress twice never double counts.
+            for field, value in (
+                ("rows_read", rows_read),
+                ("rows_transformed", rows_transformed),
+                ("rows_inserted", rows_inserted),
+                ("rows_skipped", rows_skipped),
+            ):
+                if value is not None:
+                    self.stats[f"total_{field}"] += value - (stats.get(field) or 0)
+                    stats[field] = value
             if errors is not None:
                 stats["errors"] = errors
         
@@ -293,7 +359,7 @@ class MigrationLogger:
         }
         
         with open(self.log_dir / f"validation_errors_{self.migration_name}.log", "a", encoding="utf-8") as f:
-            f.write(json.dumps(error_detail) + "\n")
+            f.write(_dumps(error_detail) + "\n")
     
     def log_relation_error(self, table: str, row_id: Any, relation: str, missing_value: Any):
         """Log relationship resolution errors."""
@@ -364,7 +430,7 @@ class MigrationLogger:
             parts.append(f"[{table}]")
         parts.append(message)
         if data:
-            parts.append(f"DATA:{json.dumps(data, default=str)}")
+            parts.append(f"DATA:{_dumps(data)}")
         return " - ".join(parts)
     
     def _track_stat(self, level: str, table: str | None = None, data: dict | None = None):
@@ -382,12 +448,20 @@ class MigrationLogger:
             }
     
     def _close_loggers(self):
-        """Close all log handlers."""
-        for logger_name in ["migration", "errors", "data"]:
-            logger = logging.getLogger(f"migration_{logger_name}")
-            for handler in logger.handlers:
-                handler.close()
+        """Close this logger's handlers (releasing the files). Safe to repeat."""
+        handlers, self._handlers = self._handlers, []
+        for logger in (self.main_logger, self.error_logger, self.data_logger):
+            for handler in list(logger.handlers):
                 logger.removeHandler(handler)
+        for handler in handlers:
+            with contextlib.suppress(Exception):
+                handler.close()
+        if self._name_key is not None:
+            with _ACTIVE_LOCK:
+                _ACTIVE_NAMES.discard(self._name_key)
+            self._name_key = None
+
+    close = _close_loggers
     
     def log_row_sample(
         self,
@@ -401,8 +475,8 @@ class MigrationLogger:
         Useful for debugging transformation logic.
         """
         self.data_logger.info(f"SAMPLE - Table:{table}")
-        self.data_logger.info(f"  Source: {json.dumps(source_row, default=str)}")
-        self.data_logger.info(f"  Dest:   {json.dumps(dest_row, default=str)}")
+        self.data_logger.info(f"  Source: {_dumps(source_row)}")
+        self.data_logger.info(f"  Dest:   {_dumps(dest_row)}")
     
     def log_performance_metrics(
         self,

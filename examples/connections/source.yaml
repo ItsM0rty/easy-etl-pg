@@ -6,3 +6,4 @@ database:
   name: ${SOURCE_DB_NAME}
   username: ${SOURCE_DB_USER}
   password: ${SOURCE_DB_PASSWORD}
+  connect_timeout: ${SOURCE_DB_CONNECT_TIMEOUT:-10}   # optional: whole seconds, 1 or more

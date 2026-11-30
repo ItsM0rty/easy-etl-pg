@@ -5,3 +5,4 @@ database:
   name: ${DEST_DB_NAME}
   username: ${DEST_DB_USER}
   password: ${DEST_DB_PASSWORD}
+  connect_timeout: ${DEST_DB_CONNECT_TIMEOUT:-10}   # optional: whole seconds, 1 or more
